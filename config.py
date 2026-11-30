@@ -1088,6 +1088,26 @@ DOC_RERANK_MAX_KEEP = int(os.getenv('DOC_RERANK_MAX_KEEP', 30))         # Safety
 EMAIL_DISPATCHER_ENABLED = True    # Auto-start with service
 EMAIL_POLL_INTERVAL = 60           # Seconds between polls
 
+_SECRET_NAME_PARTS = ('PWD', 'PASSWORD', 'PASSWD', 'SECRET', 'TOKEN', 'KEY',
+                      'CONN_STR', 'CONNECTION_STRING')
+
+
+def _override_for_display(key, value):
+    """What the 'Override applied' line may show. That line goes to the
+    console and to the service logs, and it used to print database passwords
+    in full (2026-11-30: one was pasted into a support chat with a startup
+    error). Settings whose NAME says they hold a secret are starred out; a
+    connection string keeps everything but its password."""
+    name = str(key).upper()
+    if not any(part in name for part in _SECRET_NAME_PARTS):
+        return value
+    if isinstance(value, str) and 'CONN' in name:
+        import re
+        return re.sub(r'(?i)\b(PWD|PASSWORD)\s*=\s*(\{[^}]*\}|[^;]*)',
+                      lambda m: m.group(1) + '=***', value)
+    return '***' if value not in (None, '') else value
+
+
 # Function to override config parameters from user_config.py if it exists os.getcwd()
 def load_user_config():
     user_config_path = os.path.join(_APP_ROOT, "user_config.py")
@@ -1105,9 +1125,139 @@ def load_user_config():
             for key, value in user_config_namespace.items():
                 if not key.startswith('__'):  # Skip special Python variables
                     setattr(current_module, key, value)
-                    print(f"Override applied: {key} = {value}")
+                    print(f"Override applied: {key} = {_override_for_display(key, value)}")
         except Exception as e:
             print(f"Failed to load user_config: {e}")
 
 # Load user-defined configuration parameters
 load_user_config()
+
+
+# ---------------------------------------------------------------------------
+# Database driver check (2026-11-30)
+# ---------------------------------------------------------------------------
+# WHY: the driver is chosen above from what is INSTALLED, never from what
+# WORKS. At a client, 'ODBC Driver 17 for SQL Server' was present on the
+# server but could not connect from our programs, while the legacy
+# 'SQL Server' driver could. Every service picked Driver 17, died at its first
+# connection with pyodbc's "The driver did not supply an error!", and nothing
+# said which driver had been used. Two environments were down for a day.
+#
+# So, once per process, after user_config.py has been applied (the database
+# settings often come from there): open ONE connection with the chosen driver.
+#   - it connects                   -> nothing changes, nothing is printed;
+#   - it fails, the other one works -> use the one that works, say so loudly;
+#   - nothing connects              -> change nothing, and print what was
+#                                      tried and why each attempt failed.
+# Only the two drivers this app already knows are tried (Driver 18 is still
+# left out: it encrypts by default and breaks servers without TLS).
+#
+# Switches (both optional):
+#   DB_DRIVER_CHECK=false        skip the check (the pre-change behaviour)
+#   DB_DRIVER_CHECK_TIMEOUT=10   seconds to wait for each login attempt
+
+DB_DRIVER_NOTE = ''     # what the check found; '' = not run, or chosen driver fine
+
+
+def _db_driver_failure_text(exc):
+    """A connection failure in words a person can act on."""
+    text = ' '.join(str(a) for a in getattr(exc, 'args', ()) if a) or str(exc)
+    text = ' '.join(text.split())
+    if 'did not supply an error' in text.lower():
+        return ("the driver gave no error message at all. It failed before it "
+                "could reach the database, which means the driver itself is "
+                "not working inside this program: repair or reinstall it, or "
+                "check whether security software is blocking it")
+    return text or exc.__class__.__name__
+
+
+def _db_driver_candidates(chosen, installed):
+    """The chosen driver first, then the other driver(s) this app knows, as
+    they are named on this machine."""
+    by_lower = {str(d).strip().lower(): str(d).strip() for d in (installed or [])}
+    out = [chosen]
+    for name in (_DB_DRIVER_PREFERRED, _DB_DRIVER_LEGACY):
+        found = by_lower.get(name.lower())
+        if found and found.lower() not in {d.lower() for d in out}:
+            out.append(found)
+    return out
+
+
+def _verify_db_driver():
+    """See the block comment above. Never raises; returns the note it set."""
+    global DB_DRIVER, CONNECTION_STRING, DB_DRIVER_NOTE
+    if str(os.getenv('DB_DRIVER_CHECK', 'true')).strip().lower() in ('0', 'false', 'no', 'off'):
+        return ''
+    server, database = str(DATABASE_SERVER or ''), str(DATABASE_NAME or '')
+    uid, pwd = str(DATABASE_UID or ''), str(DATABASE_PWD or '')
+    chosen = str(DB_DRIVER or '')
+    if not (server and uid and chosen):
+        return ''           # nothing to connect with (a tool, a build step)
+    try:
+        import pyodbc
+    except Exception:
+        return ''
+    try:
+        installed = list(pyodbc.drivers())
+    except Exception:
+        installed = []
+    try:
+        wait = int(float(os.getenv('DB_DRIVER_CHECK_TIMEOUT', '') or 10))
+    except (TypeError, ValueError):
+        wait = 10
+
+    failed, works = [], None
+    for driver in _db_driver_candidates(chosen, installed):
+        try:
+            conn = pyodbc.connect(
+                f"DRIVER={{{driver}}};SERVER={server};DATABASE={database};"
+                f"UID={uid};PWD={pwd}", timeout=wait)
+            try:
+                conn.close()
+            except Exception:
+                pass
+            works = driver
+            break
+        except Exception as e:
+            failed.append((driver, _db_driver_failure_text(e)))
+
+    if works and works == chosen:
+        return ''
+    where = f"server '{server}', database '{database}', user '{uid}'"
+    bar = '=' * 78
+    lines = [bar]
+    if works:
+        lines.append("[config] DATABASE DRIVER CHANGED FOR THIS RUN")
+        lines.append(f"  The chosen driver could not connect to {where}:")
+        for driver, why in failed:
+            lines.append(f"    '{driver}': {why}")
+        lines.append(f"  The driver '{works}' connects, so it is used instead.")
+        if works.lower() == _DB_DRIVER_LEGACY.lower():
+            lines.append("  Note: with this older driver, saving very large text "
+                         "(for example a big spreadsheet) can fail.")
+        lines.append(f"  To stop this message, fix the failed driver, or set "
+                     f"DATABASE_DRIVER={works} in the .env file.")
+        if isinstance(CONNECTION_STRING, str):
+            CONNECTION_STRING = CONNECTION_STRING.replace(
+                f"DRIVER={{{chosen}}}", f"DRIVER={{{works}}}")
+        DB_DRIVER = works
+        DB_DRIVER_NOTE = (f"'{chosen}' could not connect ({failed[0][1]}); "
+                          f"using '{works}'")
+    else:
+        lines.append("[config] CANNOT CONNECT TO THE DATABASE")
+        lines.append(f"  Tried {where} with every driver this app can use:")
+        for driver, why in failed:
+            lines.append(f"    '{driver}': {why}")
+        lines.append("  Nothing was changed. The program will fail at its "
+                     "first database call until this is fixed.")
+        DB_DRIVER_NOTE = "no driver could connect: " + "; ".join(
+            f"'{d}': {w}" for d, w in failed)
+    lines.append(bar)
+    print("\n".join(lines), file=sys.stderr, flush=True)
+    return DB_DRIVER_NOTE
+
+
+try:
+    _verify_db_driver()
+except Exception as _e:        # the check must never be the thing that fails
+    print(f"[config] database driver check skipped: {_e}", file=sys.stderr)
