@@ -1665,6 +1665,21 @@ def groups():
     return render_template('groups.html')
 
 
+def home_goes_to_login():
+    """True when HOME_REDIRECT_TO_LOGIN is switched on in .env.
+
+    By default the site's address (/) shows the public landing page to a
+    visitor who is not signed in. With this on, that visitor is sent to the
+    sign-in page instead. Signed-in users are not affected either way.
+
+    It has to be done here and not as a redirect rule in the web server in
+    front of AI Hub: sign-in sends people to / and /login sends a signed-in
+    person to / as well, so a rule that knows nothing about who is signed in
+    loops. Read on each request, like the other switches in home().
+    """
+    return os.getenv('HOME_REDIRECT_TO_LOGIN', 'false').strip().lower() in ('true', '1', 'yes', 'on')
+
+
 @app.route('/')
 def home():
     """
@@ -1705,9 +1720,13 @@ def home():
         if current_user.is_authenticated:
             return redirect(url_for('dashboard'))
         else:
+            # HOME_REDIRECT_TO_LOGIN=true (off by default): a visitor who is
+            # not signed in goes straight to the sign-in page.
+            if home_goes_to_login():
+                return redirect(url_for('login'))
             # Show public landing page for non-authenticated users
             return render_template('landing.html')
-            
+
     except Exception as e:
         print(str(e))
         logger.error(str(e))
