@@ -75,15 +75,17 @@ def test_logout_from_the_agent_lands_on_the_sign_in_form_with_the_way_back():
     logout_user.assert_called_once_with()
     assert where == "/login?next=/the_agent_redirect"
     # the sticky Classic choice ends with the session; nothing else is touched
-    # here (The Agent has already dropped its own token on this path)
-    assert session == {"other": 1}
+    # here (The Agent has already dropped its own token on this path), apart
+    # from the note that keeps automatic single sign-on from undoing the
+    # logout (2.4.3, tests_v2/unit/test_sso_auto_sign_in.py)
+    assert session == {"other": 1, "sso_signed_out": True}
 
 
 def test_plain_logout_lands_where_it_always_did_and_leaves_the_note_for_the_agent():
     where, session, logout_user = _logout({}, {"classic_mode": True})
     logout_user.assert_called_once_with()
     assert where == "/home"
-    assert session == {"agent_sign_out": True}
+    assert session == {"agent_sign_out": True, "sso_signed_out": True}
 
 
 def test_then_is_a_keyword_not_an_address():

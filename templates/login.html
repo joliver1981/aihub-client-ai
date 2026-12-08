@@ -157,7 +157,7 @@ function toggleDocTheme(){var p=document.getElementById('docPage'),i=document.ge
    instead of to the landing page: the same hidden frame the landing page
    carries, so Logout still ends The Agent in this browser. The note is
    one-time, so whichever of the two pages is shown first uses it. #}
-{% set agent_page = agent_sign_out_page() %}
+{% set agent_page = agent_sign_out_page() if agent_sign_out_page is defined else '' %}
 {% if agent_page %}
 <iframe src="{{ agent_page }}" title="Signing out of The Agent" aria-hidden="true" tabindex="-1"
         sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer"

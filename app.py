@@ -1491,6 +1491,19 @@ def set_user_id_for_tracking(module_name, request_id=None, user_id=None):
 #####################
 # AUTH ROUTES
 #####################
+def sso_auto_sign_in():
+    """A redirect that starts single sign-on in place of the sign-in page, or
+    None to show the page. The rules are in auth/saml_routes.py
+    (auto_sign_in_response). Any failure here shows the page: a fault in
+    single sign-on must never take the password form away."""
+    try:
+        from auth.saml_routes import auto_sign_in_response
+        return auto_sign_in_response()
+    except Exception as e:
+        logger.warning(f"Automatic single sign-on skipped: {e}")
+        return None
+
+
 @app.route("/login", methods=['GET', 'POST'])
 def login():
     # Check for initial setup first
@@ -1501,6 +1514,13 @@ def login():
     if current_user.is_authenticated:
         print('User already authenticated, returning to home...')
         return redirect(url_for('home'))
+
+    # Single sign-on set up: go straight to it instead of showing this page
+    # (SSO_AUTO_SIGN_IN, on by default). /login?local=1 always shows the page.
+    sso_redirect = sso_auto_sign_in()
+    if sso_redirect is not None:
+        return sso_redirect
+
     form = LoginForm()
     if form.validate_on_submit():
         print('validate on submit == True...')
@@ -1519,6 +1539,7 @@ def login():
             if auth_result['success']:
                 user = auth_result['user']
                 print(f"User authenticated via {auth_result['provider']}: {user.username}")
+                session.pop('sso_signed_out', None)
                 login_user(user, remember=form.remember.data)
 
                 next_page = request.args.get('next')
@@ -1535,6 +1556,7 @@ def login():
             print(f"Provider chain error, falling back to local auth: {str(e)}")
             user = User.get_by_username(form.username.data)
             if user and user.password and bcrypt.check_password_hash(user.password, form.password.data):
+                session.pop('sso_signed_out', None)
                 login_user(user, remember=form.remember.data)
                 next_page = request.args.get('next')
                 return redirect(next_page) if next_page else redirect(url_for('home'))
@@ -1554,6 +1576,12 @@ def logout():
     # routed into The Agent again, even after signing back in (james,
     # 2026-09-03). Logging out ends that choice; the next sign-in starts clean.
     session.pop('classic_mode', None)
+    # With single sign-on set up, the sign-in page sends a signed-out visitor
+    # straight to the identity provider, which still knows this person and
+    # would sign them back in at once. This note keeps the sign-in page on
+    # screen in this browser until someone signs in again (see
+    # auto_sign_in_response in auth/saml_routes.py).
+    session['sso_signed_out'] = True
     # The Agent's "session expired" screen (james, 2026-10-07) sends users
     # here with ?then=agent: land on the sign-in FORM (home would show the
     # public landing page) and come back into The Agent after signing in.
@@ -1666,18 +1694,19 @@ def groups():
 
 
 def home_goes_to_login():
-    """True when HOME_REDIRECT_TO_LOGIN is switched on in .env.
+    """True unless HOME_REDIRECT_TO_LOGIN is switched off in .env.
 
-    By default the site's address (/) shows the public landing page to a
-    visitor who is not signed in. With this on, that visitor is sent to the
-    sign-in page instead. Signed-in users are not affected either way.
+    A visitor who is not signed in and opens the site's address (/) is sent
+    to the sign-in page. With HOME_REDIRECT_TO_LOGIN=false they see the
+    public landing page instead, as they did before 2.4.3. Signed-in users
+    are not affected either way.
 
     It has to be done here and not as a redirect rule in the web server in
     front of AI Hub: sign-in sends people to / and /login sends a signed-in
     person to / as well, so a rule that knows nothing about who is signed in
     loops. Read on each request, like the other switches in home().
     """
-    return os.getenv('HOME_REDIRECT_TO_LOGIN', 'false').strip().lower() in ('true', '1', 'yes', 'on')
+    return os.getenv('HOME_REDIRECT_TO_LOGIN', 'true').strip().lower() in ('true', '1', 'yes', 'on')
 
 
 @app.route('/')
@@ -1720,8 +1749,8 @@ def home():
         if current_user.is_authenticated:
             return redirect(url_for('dashboard'))
         else:
-            # HOME_REDIRECT_TO_LOGIN=true (off by default): a visitor who is
-            # not signed in goes straight to the sign-in page.
+            # A visitor who is not signed in goes straight to the sign-in
+            # page, unless HOME_REDIRECT_TO_LOGIN=false.
             if home_goes_to_login():
                 return redirect(url_for('login'))
             # Show public landing page for non-authenticated users

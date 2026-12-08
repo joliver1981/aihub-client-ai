@@ -630,6 +630,38 @@ class TestSignInRoundTrip:
         # the attempt's cookie is cleared
         assert any(c.startswith(harness.routes.STATE_COOKIE + '=;') for c in resp.headers.getlist('Set-Cookie'))
 
+    def test_a_sign_in_ends_the_notes_that_hold_automatic_sign_in_back(self, harness):
+        """Automatic single sign-on (tests_v2/unit/test_sso_auto_sign_in.py) is
+        held back in a browser by a marker cookie (an attempt is under way or
+        failed) and by a session note (the person logged out). A sign-in that
+        succeeds removes both, so the next visit is automatic again."""
+        routes = harness.routes
+        browser = harness.client()
+        with browser.session_transaction(base_url=BASE) as s:
+            s[routes.SIGNED_OUT_FLAG] = True
+            s['kept'] = 'yes'
+        request_id, relay, cookie = harness.start(harness.client())
+        resp = harness.answer(build_response(harness.signer, in_response_to=request_id,
+                                             assertion_id='_a-notes'), relay, cookie, browser)
+        assert resp.status_code == 303
+        cleared = [c for c in resp.headers.getlist('Set-Cookie') if c.startswith(routes.AUTO_COOKIE + '=;')]
+        assert len(cleared) == 1 and 'path=/login' in cleared[0].lower()
+        with browser.session_transaction(base_url=BASE) as s:
+            assert routes.SIGNED_OUT_FLAG not in s and s.get('kept') == 'yes'
+        assert browser.get('/', base_url=BASE).get_data(as_text=True) == 'home:jsmith'
+
+    def test_a_refused_sign_in_sends_people_back_to_the_form_not_round_again(self, harness):
+        request_id, relay, cookie = harness.start(harness.client())
+        resp = harness.answer(build_response(harness.signer, in_response_to=request_id, audience='urn:other',
+                                             assertion_id='_a-refused'), relay, cookie)
+        assert resp.status_code == 400
+        page = resp.get_data(as_text=True)
+        # ?local=1 always shows the sign-in page, whatever SSO_AUTO_SIGN_IN says
+        assert 'href="/login?local=1"' in page and 'href="/login"' not in page
+        # a refusal does not clear the marker: the browser stays on the form
+        assert not any(c.startswith(harness.routes.AUTO_COOKIE + '=')
+                       for c in resp.headers.getlist('Set-Cookie'))
+
     def test_next_that_leaves_the_site_is_dropped(self, harness):
         for target in ('https://evil.example.test/steal', '//evil.example.test', 'javascript:alert(1)'):
             request_id, relay, cookie = harness.start(harness.client(), '?next=' + target)

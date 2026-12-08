@@ -1,20 +1,20 @@
-"""The site's address can open on the sign-in page (HOME_REDIRECT_TO_LOGIN).
+"""The site's address opens on the sign-in page (HOME_REDIRECT_TO_LOGIN).
 
-By default / shows the public landing page to a visitor who is not signed in.
-A client asked for the sign-in page there instead. It is a setting, off by
-default, and it only changes what a signed-out visitor gets.
+Before 2.4.3, / showed the public landing page to a visitor who is not signed
+in. A client asked for the sign-in page there instead. From 2.4.3 that is the
+default (james, 2026-12-08); HOME_REDIRECT_TO_LOGIN=false brings the landing
+page back. It only changes what a signed-out visitor gets.
 
 What is pinned here (no live services needed):
 
-1. Off, or absent, or set to anything that is not a yes: the landing page, as
-   before.
-2. On: a signed-out visitor is redirected to the sign-in page.
-3. On or off, a signed-in user goes where they always did (dashboard, or The
+1. Absent, or set to a yes: a signed-out visitor is redirected to sign-in.
+2. Set to anything that is not a yes: the landing page, as before 2.4.3.
+3. Either way, a signed-in user goes where they always did (dashboard, or The
    Agent when Agent Mode sends them there). This is what a redirect rule in
    the web server could not do, and why the setting lives in the app.
-4. With it on, Logout lands on the sign-in page, so that page carries the same
-   hidden frame as the landing page: a classic Logout still ends The Agent in
-   that browser.
+4. Logout lands on the sign-in page, so that page carries the same hidden
+   frame as the landing page: a classic Logout still ends The Agent in that
+   browser.
 
 Runs standalone (python test_home_redirect_to_login.py) or under pytest, in
 either env. Force-add to git (gitignore hides test*.py).
@@ -68,26 +68,33 @@ def _home(env=None, signed_in=False, role=1, args=None, session=None):
     return ns["home"]()
 
 
-# ------------------------------------------------------------------ off by default
-def test_without_the_setting_a_signed_out_visitor_gets_the_landing_page():
-    assert _home() == "page:landing.html"
+# ------------------------------------------------------------------- on by default
+def test_without_the_setting_a_signed_out_visitor_goes_to_the_sign_in_page():
+    assert _home() == "redirect:/login"
 
 
-def test_anything_that_is_not_a_yes_leaves_the_landing_page():
-    for value in ("false", "False", "0", "no", "off", "", "  ", "login", "/login"):
-        assert _home({SETTING: value}) == "page:landing.html", repr(value)
-
-
-# ------------------------------------------------------------------------------ on
-def test_switched_on_a_signed_out_visitor_goes_to_the_sign_in_page():
+def test_a_yes_keeps_it_on():
     for value in ("true", "True", "TRUE", " true ", "1", "yes", "on"):
         assert _home({SETTING: value}) == "redirect:/login", repr(value)
 
 
 def test_the_classic_link_still_goes_to_sign_in_and_keeps_the_choice():
     session = {}
-    assert _home({SETTING: "true"}, args={"classic": "1"}, session=session) == "redirect:/login"
+    assert _home(args={"classic": "1"}, session=session) == "redirect:/login"
     assert session.get("classic_mode") is True
+
+
+# ------------------------------------------------------------------- switched off
+def test_switched_off_a_signed_out_visitor_gets_the_landing_page():
+    for value in ("false", "False", " FALSE ", "0", "no", "off"):
+        assert _home({SETTING: value}) == "page:landing.html", repr(value)
+
+
+def test_anything_that_is_not_a_yes_counts_as_off():
+    # An empty or mistyped value is someone trying to turn it off, and the
+    # landing page is the behaviour every earlier version had.
+    for value in ("", "  ", "login", "/login", "disabled"):
+        assert _home({SETTING: value}) == "page:landing.html", repr(value)
 
 
 # ------------------------------------------------- signed-in users are not affected
@@ -98,7 +105,7 @@ def test_a_signed_in_user_goes_to_the_dashboard_either_way():
 
 def test_agent_mode_still_takes_a_developer_to_the_agent_either_way():
     agent_mode = {"THE_AGENT_MODE": "true", "THE_AGENT_ENABLED": "true"}
-    for extra in ({}, {SETTING: "true"}):
+    for extra in ({}, {SETTING: "false"}, {SETTING: "true"}):
         env = dict(agent_mode, **extra)
         assert _home(env, signed_in=True, role=2) == "redirect:/the_agent_redirect", env
         # a regular user is not taken there unless The Agent is open to everyone
@@ -110,16 +117,18 @@ def test_no_loop_between_home_and_sign_in():
     signed-in person back to /login, or the browser goes round forever."""
     for role in (1, 2, 3):
         for agent in ("false", "true"):
-            env = {SETTING: "true", "THE_AGENT_MODE": agent, "THE_AGENT_ENABLED": agent}
-            assert _home(env, signed_in=True, role=role) != "redirect:/login", (role, agent)
+            for extra in ({}, {SETTING: "true"}):
+                env = dict({"THE_AGENT_MODE": agent, "THE_AGENT_ENABLED": agent}, **extra)
+                assert _home(env, signed_in=True, role=role) != "redirect:/login", (role, agent)
 
 
 # --------------------------------------- Logout still ends The Agent from this page
 def _frame_block(path):
+    """The hidden frame, from its {% if %} to its {% endif %}."""
     with open(path, encoding="utf-8") as f:
         page = f.read()
     assert page.count("agent_sign_out_page()") == 1, path     # the note is read once per page
-    start = page.index("{% set agent_page = agent_sign_out_page() %}")
+    start = page.index("{% if agent_page %}", page.index("{% set agent_page = agent_sign_out_page()"))
     return page[start:page.index("{% endif %}", start)]
 
 
@@ -142,6 +151,13 @@ def test_the_frame_is_inside_the_page_body_block():
         page = f.read()
     assert page.index("agent_sign_out_page()") < page.rindex("{% endblock %}")
     assert page.index("{% block content %}") < page.index("agent_sign_out_page()")
+
+
+def test_the_sign_in_page_still_renders_where_the_helper_is_not_registered():
+    # The sign-in page must never fail over this (it did in a test rendering
+    # of the page between 3 and 8 December 2026).
+    with open(LOGIN_HTML, encoding="utf-8") as f:
+        assert "agent_sign_out_page() if agent_sign_out_page is defined else ''" in f.read()
 
 
 if __name__ == "__main__":

@@ -153,6 +153,95 @@ def _clear_state_cookie(response):
     return response
 
 
+# ---------------------------------------------------------------------------
+# Automatic sign-in: skipping the sign-in page when single sign-on is set up
+# ---------------------------------------------------------------------------
+# Marks "this browser was just sent to the identity provider automatically".
+# Someone who comes back to the sign-in page still signed out while it is set
+# did not get in, so they are shown the page instead of being sent round
+# again. It is what stops a loop when the sign-in keeps failing. Not Secure
+# on purpose: it has to survive exactly the cases where the other cookies do
+# not. It lasts as long as one attempt may take and is removed on success.
+AUTO_COOKIE = 'aihub_sso_auto'
+# Set in the session by Logout (app.py), removed by the next sign-in. Without
+# it Logout would be undone at once: the identity provider still knows the
+# person, so the automatic sign-in would bring them straight back in.
+SIGNED_OUT_FLAG = 'sso_signed_out'
+
+_YES = ('true', '1', 'yes', 'on')
+
+
+def auto_sign_in_enabled() -> bool:
+    """SSO_AUTO_SIGN_IN in .env; on unless it is set to something else."""
+    return os.getenv('SSO_AUTO_SIGN_IN', 'true').strip().lower() in _YES
+
+
+def _attempt_cookie_will_be_kept() -> bool:
+    """SAML needs HTTPS (or localhost) for its attempt cookie. Over plain http
+    the answer would be refused, so nobody is sent there automatically."""
+    parts = urlsplit(public_base_url())
+    return parts.scheme == 'https' or (parts.hostname or '') in ('localhost', '127.0.0.1', '::1')
+
+
+def auto_sign_in_provider() -> Optional[Dict[str, Any]]:
+    """The one SAML provider a signed-out visitor can be sent to without
+    being asked, or None.
+
+    None when no SAML provider is switched on, when more than one is (the
+    person has to choose), or when a sign-in through it could not even start.
+    """
+    enabled = _enabled_saml_providers()
+    if len(enabled) != 1 or not saml.SIGNXML_AVAILABLE:
+        return None
+    config = saml_provider_config(enabled[0])
+    if not all(config.get(key) for key in ('idp_entity_id', 'idp_sso_url', 'idp_certificates')):
+        return None
+    return enabled[0] if _attempt_cookie_will_be_kept() else None
+
+
+def auto_sign_in_response():
+    """A redirect that starts single sign-on in place of showing the sign-in
+    page, or None when the page should be shown.
+
+    Called by the sign-in page for a visitor who is not signed in. Someone
+    whose identity provider already knows them lands in AI Hub without seeing
+    the page; anyone else gets the identity provider's own sign-in.
+
+    The page is shown, and local accounts stay reachable, whenever:
+      - SSO_AUTO_SIGN_IN is switched off;
+      - the address carries ?local (the way in for local accounts such as
+        the built-in admin: /login?local=1);
+      - the person logged out on this browser and has not signed in since;
+      - an automatic attempt from this browser has not ended in a sign-in;
+      - there is a message waiting to be shown (a sign-in that could not
+        start redirects here with one);
+      - the form is being submitted;
+      - there is not exactly one working SAML provider switched on.
+    """
+    from flask import session
+
+    if not auto_sign_in_enabled() or request.method != 'GET':
+        return None
+    if 'local' in request.args or request.cookies.get(AUTO_COOKIE):
+        return None
+    if session.get(SIGNED_OUT_FLAG) or session.get('_flashes'):
+        return None
+    provider = auto_sign_in_provider()
+    if provider is None:
+        return None
+    response = redirect(url_for('saml.login', provider=provider['id'],
+                                next=request.args.get('next') or None))
+    response.set_cookie(AUTO_COOKIE, '1', max_age=STATE_LIFETIME_SECONDS, httponly=True,
+                        samesite='Lax', path='/login')
+    response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+def _clear_auto_cookie(response):
+    response.delete_cookie(AUTO_COOKIE, path='/login', httponly=True, samesite='Lax')
+    return response
+
+
 def _message_page(title: str, message: str, *, ok: bool = False, detail: str = '',
                   facts: Optional[list] = None, claims: Optional[dict] = None, status: int = 200):
     """A self-contained page for an attempt that signed nobody in.
@@ -163,7 +252,7 @@ def _message_page(title: str, message: str, *, ok: bool = False, detail: str = '
     """
     template = current_app.jinja_env.get_template('auth/saml_message.html')
     html = template.render(title=title, message=message, ok=ok, detail=detail, facts=facts or [],
-                           claims=claims or {}, sign_in_url=url_for('login'))
+                           claims=claims or {}, sign_in_url=url_for('login', local=1))
     _leave_session_untouched()
     return _clear_state_cookie(Response(html, status=status, mimetype='text/html'))
 
@@ -370,10 +459,12 @@ def create_saml_blueprint(db, user_class, bcrypt_instance) -> Blueprint:
                                  'Your sign-in was verified, but your account is not set up for AI Hub. '
                                  'Ask your AI Hub administrator for access.', status=403)
 
+        from flask import session
+        session.pop(SIGNED_OUT_FLAG, None)
         login_user(user)
         logger.info(f"SAML authentication successful for user: {user.username}")
         target = (state or {}).get('n') or url_for('home')
-        return _clear_state_cookie(redirect(target, code=303))
+        return _clear_auto_cookie(_clear_state_cookie(redirect(target, code=303)))
 
     @bp.route('/metadata')
     def metadata():
