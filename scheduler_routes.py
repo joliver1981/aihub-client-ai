@@ -594,11 +594,23 @@ def get_all_schedules_by_type(job_type):
         for sc in schedules:
             sc['timezone'] = _zone_for(zones, sc['scheduled_job_id'], sc['id'])
 
+        # each schedule's overlap rule (on unless switched off) and, when its
+        # most recent run was skipped by that rule, when and why
+        overlap_off = _schedules_allowing_overlap(cursor, [sc['scheduled_job_id'] for sc in schedules])
+        try:
+            last_skips = _last_skips(cursor, [sc['id'] for sc in schedules])
+        except Exception as skip_err:
+            logger.warning(f"Could not read the last skipped runs: {skip_err}")
+            last_skips = {}
+        for sc in schedules:
+            sc['skip_if_running'] = (int(sc['scheduled_job_id']), int(sc['id'])) not in overlap_off
+            sc['last_skip'] = last_skips.get(int(sc['id']))
+
         cursor.close()
         conn.close()
-        
+
         return jsonify(schedules)
-        
+
     except Exception as e:
         logger.error(f"Error getting workflow schedules: {str(e)}")
         return jsonify({'error': str(e)}), 500
@@ -690,12 +702,14 @@ def get_job_schedules_by_type_and_target_id(job_id, job_type):
             schedules.append(schedule)
         
         zones = _schedule_zones(cursor, [scheduled_job_id])
+        overlap_off = _schedules_allowing_overlap(cursor, [scheduled_job_id])
         for sc in schedules:
             sc['timezone'] = _zone_for(zones, scheduled_job_id, sc['id'])
+            sc['skip_if_running'] = (int(scheduled_job_id), int(sc['id'])) not in overlap_off
 
         cursor.close()
         conn.close()
-        
+
         return jsonify(schedules)  # Return empty list if no schedules
         
     except Exception as e:
@@ -819,10 +833,14 @@ def get_job_schedule_by_type(job_id, job_type, schedule_id):
         }
         schedule['timezone'] = _zone_for(_schedule_zones(cursor, [scheduled_job_id]),
                                          scheduled_job_id, schedule_id)
-        
+        # the overlap rule: on unless this schedule switched it off
+        schedule['skip_if_running'] = (
+            (int(scheduled_job_id), int(schedule_id))
+            not in _schedules_allowing_overlap(cursor, [scheduled_job_id]))
+
         cursor.close()
         conn.close()
-        
+
         return jsonify(schedule)
         
     except Exception as e:
@@ -978,14 +996,20 @@ def create_job_schedule_by_type(job_id, job_type):
 
         if zone:
             _set_schedule_zone(cursor, scheduled_job_id, schedule_id, zone)
-        
+
+        # Overlap rule: on unless the caller switched it off (nothing is stored
+        # for "on", which is what a schedule without the setting means too).
+        skip_if_running = _skip_setting(data.get('skip_if_running'))
+        if not skip_if_running:
+            _set_schedule_skip(cursor, scheduled_job_id, schedule_id, False)
+
         # Commit changes
         conn.commit()
-        
+
         # Return the created schedule
         cursor.close()
         conn.close()
-        
+
         return jsonify({
             'id': schedule_id,
             'job_id': job_id,  # Return the document job ID for consistency in the API
@@ -993,6 +1017,7 @@ def create_job_schedule_by_type(job_id, job_type):
             'type': data.get('type'),
             'is_active': data.get('is_active', True),
             'timezone': zone or None,
+            'skip_if_running': skip_if_running,
         }), 201
         
     except Exception as e:
@@ -1239,6 +1264,13 @@ def update_job_schedule_by_type(job_id, job_type, schedule_id):
                                zone if type_row and type_row[0] == 'cron' else '')
             conn.commit()
 
+        # The overlap rule changes ONLY when the caller sends 'skip_if_running'
+        # — an edit that does not mention it leaves the schedule's setting alone.
+        if 'skip_if_running' in data:
+            _set_schedule_skip(cursor, scheduled_job_id, schedule_id,
+                               _skip_setting(data.get('skip_if_running')))
+            conn.commit()
+
         # Return success
         cursor.close()
         conn.close()
@@ -1325,16 +1357,17 @@ def delete_job_schedule_by_type(job_id, job_type, schedule_id):
         # Delete the schedule from the database (and its own cron zone, if any)
         cursor.execute("DELETE FROM ScheduleDefinitions WHERE ScheduleId = ?", schedule_id)
         _set_schedule_zone(cursor, scheduled_job_id, schedule_id, '')
+        _set_schedule_skip(cursor, scheduled_job_id, schedule_id, True)   # its overlap setting too
         conn.commit()
-        
+
         cursor.close()
         conn.close()
-        
+
         # Note: The APScheduler job will be cleaned up on the next sync cycle
         # (orphan cleanup removes jobs with no matching DB record)
-        
+
         return jsonify({'message': f'Schedule {schedule_id} deleted successfully'})
-        
+
     except Exception as e:
         logger.error(f"Error deleting job schedule: {str(e)}")
         return jsonify({'error': str(e)}), 500
@@ -1856,10 +1889,90 @@ def _zone_for(zones, scheduled_job_id, schedule_id):
 
 
 def _without_schedule_zones(parameters):
-    """Job parameters minus the scheduler's own per-schedule zone keys — what a
-    workflow run receives as variables (same rule as the engine)."""
+    """Job parameters minus the scheduler's own per-schedule keys (zone, overlap
+    rule) — what a workflow run receives as variables (same rule as the engine)."""
     return {k: v for k, v in (parameters or {}).items()
-            if not str(k).startswith(_SCHEDULE_TZ_PREFIX)}
+            if not str(k).startswith((_SCHEDULE_TZ_PREFIX, _SCHEDULE_SKIP_PREFIX))}
+
+
+# ── Scheduled runs do not overlap (2026-12-10) ──────────────────────────────
+# A scheduled workflow run is skipped while the previous run of that workflow
+# is still in progress (schedule_overlap.py). It is a setting of each schedule,
+# ON unless switched off, stored like the zone: job parameter
+# "skip_if_running@<ScheduleId>" = "false" — the key
+# job_scheduler.SCHEDULE_SKIP_PREFIX reads. No parameter means ON, so nothing
+# is written for the usual case and older schedules need no data change.
+_SCHEDULE_SKIP_PREFIX = "skip_if_running@"
+_SKIP_OFF_VALUES = {"false", "0", "no", "off"}
+
+
+def _skip_setting(value):
+    """A request's 'skip_if_running' as True/False (anything but an explicit
+    off is on: the rule is the default)."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return True
+    return str(value).strip().lower() not in _SKIP_OFF_VALUES
+
+
+def _set_schedule_skip(cursor, scheduled_job_id, schedule_id, skip_if_running):
+    """Store one schedule's overlap setting: a row only when it is switched
+    off; switching it back on (or deleting the schedule) removes the row."""
+    name = f"{_SCHEDULE_SKIP_PREFIX}{int(schedule_id)}"
+    cursor.execute("DELETE FROM ScheduledJobParameters WHERE ScheduledJobId = ? AND ParameterName = ?",
+                   int(scheduled_job_id), name)
+    if not skip_if_running:
+        cursor.execute("""INSERT INTO ScheduledJobParameters
+                          (ScheduledJobId, ParameterName, ParameterValue, ParameterType)
+                          VALUES (?, ?, ?, 'string')""", int(scheduled_job_id), name, 'false')
+
+
+def _schedules_allowing_overlap(cursor, scheduled_job_ids):
+    """{(job_id, schedule_id)} of the schedules whose overlap rule is switched off."""
+    ids = sorted({int(j) for j in scheduled_job_ids if j is not None})
+    off = set()
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        cursor.execute(
+            "SELECT ScheduledJobId, ParameterName, ParameterValue FROM ScheduledJobParameters "
+            f"WHERE ScheduledJobId IN ({','.join('?' * len(chunk))}) "
+            "AND ParameterName LIKE 'skip[_]if[_]running@%'", *chunk)
+        for job_id, pname, pvalue in cursor.fetchall():
+            pname = str(pname)
+            if not pname.startswith(_SCHEDULE_SKIP_PREFIX):
+                continue
+            if str(pvalue or '').strip().lower() not in _SKIP_OFF_VALUES:
+                continue
+            try:
+                off.add((int(job_id), int(pname[len(_SCHEDULE_SKIP_PREFIX):])))
+            except ValueError:
+                pass
+    return off
+
+
+def _last_skips(cursor, schedule_ids):
+    """{schedule_id: {'time', 'message'}} for the schedules whose most recent
+    recorded run was skipped — so the schedule list can say so. A schedule whose
+    latest run started (or failed) is not in the result."""
+    ids = sorted({int(s) for s in schedule_ids if s is not None})
+    out = {}
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        cursor.execute(
+            "SELECT e.ScheduleId, e.StartTime, e.Status, e.ResultMessage "
+            "FROM ScheduleExecutionHistory e "
+            "JOIN (SELECT ScheduleId, MAX(ExecutionId) AS LastId FROM ScheduleExecutionHistory "
+            f"      WHERE ScheduleId IN ({','.join('?' * len(chunk))}) GROUP BY ScheduleId) l "
+            "  ON l.LastId = e.ExecutionId", *chunk)
+        for schedule_id, start_time, status, message in cursor.fetchall():
+            if str(status or '').lower() != 'skipped':
+                continue
+            out[int(schedule_id)] = {
+                'time': start_time.isoformat() if hasattr(start_time, 'isoformat') else start_time,
+                'message': message,
+            }
+    return out
 
 
 def _create_schedule(cursor, job_id, schedule_data):

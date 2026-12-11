@@ -2841,7 +2841,27 @@ function loadWorkflowSchedules() {
                     if (schedule.max_runs) {
                         runsInfo = `${schedule.current_runs || 0}/${schedule.max_runs} executions completed`;
                     }
-                    
+
+                    // Overlap rule: say so when this schedule lets runs overlap, and
+                    // when its most recent scheduled run was skipped (and why), so a
+                    // skipped run is never silent.
+                    const overlapInfo = schedule.skip_if_running === false
+                        ? '<small class="d-block text-muted">Scheduled runs may overlap (skipping is switched off for this schedule)</small>'
+                        : '';
+                    let skipInfo = '';
+                    if (schedule.last_skip) {
+                        const skippedAt = schedule.last_skip.time
+                            ? formatDateTime(new Date(normalizeUtcDateString(schedule.last_skip.time))) : '';
+                        // the badge already says "Skipped": drop the word from the front of the reason
+                        let skipReason = String(schedule.last_skip.message || '').replace(/^Skipped:\s*/i, '');
+                        skipReason = skipReason
+                            ? skipReason.charAt(0).toUpperCase() + skipReason.slice(1)
+                            : 'The previous run of this workflow was still in progress.';
+                        skipInfo = `<small class="d-block mt-1"><span class="badge bg-warning text-dark">Skipped</span> `
+                            + `${escapeScheduleText(skippedAt)}${skippedAt ? ' &mdash; ' : ''}`
+                            + `${escapeScheduleText(skipReason)}</small>`;
+                    }
+
                     html += `
                         <div class="list-group-item">
                             <div class="d-flex w-100 justify-content-between">
@@ -2851,6 +2871,8 @@ function loadWorkflowSchedules() {
                             <p class="mb-1">${nextRun}</p>
                             <small>${lastRun}</small>
                             ${runsInfo ? `<small class="d-block">${runsInfo}</small>` : ''}
+                            ${overlapInfo}
+                            ${skipInfo}
                             <div class="mt-2">
                                 <button type="button" class="btn btn-outline-primary btn-sm" 
                                         onclick="editWorkflowSchedule(${schedule.id}, ${schedule.workflow_id})">
@@ -2936,6 +2958,20 @@ function loadWorkflowsForDropdown() {
         });
 }
 
+// Text from the server shown inside the schedule list (built as HTML).
+function escapeScheduleText(value) {
+    return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+// The overlap tick box of a schedule form: ticked (skip a run while the
+// previous one is still in progress) unless the box exists and is unticked.
+function skipIfRunningChoice(elementId) {
+    const box = document.getElementById(elementId);
+    return box ? box.checked : true;
+}
+
 // Toggle schedule type fields
 // The browser's IANA time zone (e.g. "America/Toronto"), or '' if unknown.
 function browserTimeZone() {
@@ -3012,6 +3048,8 @@ function saveWorkflowSchedule() {
         end_date: document.getElementById('endDate').value || null,
         max_runs: document.getElementById('maxRuns').value ? parseInt(document.getElementById('maxRuns').value) : null,
         is_active: document.getElementById('isActive').checked,
+        // Skip a scheduled run while the previous run of the workflow is still in progress
+        skip_if_running: skipIfRunningChoice('skipIfRunning'),
         // Add timezone offset in minutes
         timezone_offset: new Date().getTimezoneOffset()
     };
@@ -3122,6 +3160,9 @@ function editWorkflowSchedule(scheduleId, workflowId) {
                     // Other settings
                     document.getElementById('editMaxRuns').value = schedule.max_runs || '';
                     document.getElementById('editIsActive').checked = schedule.is_active;
+                    // Overlap rule: ticked unless this schedule switched it off
+                    const editSkipBox = document.getElementById('editSkipIfRunning');
+                    if (editSkipBox) editSkipBox.checked = schedule.skip_if_running !== false;
                     
                     // Show modal
                     const modal = new bootstrap.Modal(document.getElementById('editWorkflowScheduleModal'));
@@ -3150,6 +3191,8 @@ function updateWorkflowSchedule() {
         end_date: document.getElementById('editEndDate').value || null,
         max_runs: document.getElementById('editMaxRuns').value ? parseInt(document.getElementById('editMaxRuns').value) : null,
         is_active: document.getElementById('editIsActive').checked,
+        // Skip a scheduled run while the previous run of the workflow is still in progress
+        skip_if_running: skipIfRunningChoice('editSkipIfRunning'),
         // Add timezone offset in minutes
         timezone_offset: new Date().getTimezoneOffset()
     };

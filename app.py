@@ -166,6 +166,13 @@ workflow_client = WorkflowAPIClient(
 # Set to False to use in-process execution (original behavior)
 USE_WORKFLOW_EXECUTOR_SERVICE = os.getenv('USE_WORKFLOW_EXECUTOR_SERVICE', 'true').lower() == 'true'
 
+# Scheduled runs do not overlap (schedule_overlap.py). Loaded softly: without
+# the module every run starts as it did before.
+try:
+    import schedule_overlap
+except Exception:  # pragma: no cover
+    schedule_overlap = None
+
 
 def initialize_agent_environments(app):
     """Initialize Agent Environments module using cloud configuration"""
@@ -12164,6 +12171,10 @@ def run_workflow():
         # results (a My Work notice only when they ask; they are watching).
         from workflow_files_routes import requester_for_run
         requested_by = requester_for_run(initiator, notify=bool(data.get('notify_requester', False)))
+        # A scheduled run asks to be skipped while a run of the same workflow is
+        # in progress; the engine that runs workflows decides (schedule_overlap.py).
+        skip_if_running = bool(schedule_overlap) and schedule_overlap.wants_skip(
+            data.get(schedule_overlap.REQUEST_FLAG))
 
         if USE_WORKFLOW_EXECUTOR_SERVICE:
             try:
@@ -12172,7 +12183,17 @@ def run_workflow():
                     initiator=initiator,
                     variables=runtime_variables or None,
                     requested_by=requested_by or None,
+                    skip_if_running=skip_if_running,
                 )
+                if result.get('status') == 'skipped':
+                    # not started: hand the engine's answer back as it is
+                    return jsonify({
+                        "status": "skipped",
+                        "message": result.get('message') or "A run of this workflow is still in progress",
+                        "running_execution_id": result.get('running_execution_id'),
+                        "running_status": result.get('running_status'),
+                        "running_since": result.get('running_since'),
+                    })
                 return jsonify({
                     "status": "success",
                     "message": "Workflow execution started",
@@ -12208,14 +12229,31 @@ def run_workflow():
                         'defaultValue': str(var_value) if var_value is not None else '',
                     }
 
-            execution_id = workflow_engine.start_workflow(workflow_id, workflow_data, initiator,
-                                                          requested_by=requested_by or None)
+            def _start():
+                return workflow_engine.start_workflow(workflow_id, workflow_data, initiator,
+                                                      requested_by=requested_by or None)
+
+            if skip_if_running:
+                execution_id, running = schedule_overlap.start_unless_running(
+                    lambda: workflow_engine.active_executions, workflow_id, _start)
+                if running is not None:
+                    message = schedule_overlap.skipped_message(running)
+                    logger.warning(f"Workflow {workflow_id} not started for initiator {initiator}: {message}")
+                    return jsonify({
+                        "status": "skipped",
+                        "message": message,
+                        "running_execution_id": running.get("execution_id"),
+                        "running_status": running.get("status"),
+                        "running_since": running.get("started_at"),
+                    })
+            else:
+                execution_id = _start()
             return jsonify({
                 "status": "success",
                 "message": "Workflow execution started",
                 "execution_id": execution_id
             })
-        
+
     except Exception as e:
         logger.error(f"Error starting workflow: {str(e)}")
         capture_exception(e)  # telemetry

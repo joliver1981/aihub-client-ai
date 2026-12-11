@@ -29,6 +29,13 @@ from email_agent_dispatcher import EmailAgentDispatcher, get_dispatcher
 from CommonUtils import rotate_logs_on_startup, get_db_connection_string, get_db_connection, Timer, get_log_path
 import config as cfg
 
+# Scheduled runs do not overlap (schedule_overlap.py). Loaded softly: without
+# the module this service still starts and every run starts as it did before.
+try:
+    import schedule_overlap
+except Exception:  # pragma: no cover
+    schedule_overlap = None
+
 # Telemetry
 from telemetry import (
     capture_exception,
@@ -320,8 +327,33 @@ def run_workflow():
         requested_by = data.get('requested_by') if isinstance(data.get('requested_by'), dict) else None
         
         logger.info(f"Starting workflow {workflow_id} for initiator {initiator}")
-        execution_id = workflow_engine.start_workflow(workflow_id, workflow_data, initiator,
-                                                      requested_by=requested_by)
+
+        def _start():
+            return workflow_engine.start_workflow(workflow_id, workflow_data, initiator,
+                                                  requested_by=requested_by)
+
+        # A scheduled run asks to be skipped while a run of the same workflow
+        # is in progress (decided from the runs this engine holds in memory).
+        skip_if_running = bool(schedule_overlap) and schedule_overlap.wants_skip(
+            data.get(schedule_overlap.REQUEST_FLAG))
+        if data.get('skip_if_running') and not schedule_overlap:
+            logger.error("skip_if_running was asked for but schedule_overlap is not available: "
+                         f"workflow {workflow_id} starts without the check")
+        if skip_if_running:
+            execution_id, running = schedule_overlap.start_unless_running(
+                lambda: _active_executions_snapshot(workflow_engine), workflow_id, _start)
+            if running is not None:
+                message = schedule_overlap.skipped_message(running)
+                logger.warning(f"Workflow {workflow_id} not started for initiator {initiator}: {message}")
+                return jsonify({
+                    "status": "skipped",
+                    "message": message,
+                    "running_execution_id": running.get("execution_id"),
+                    "running_status": running.get("status"),
+                    "running_since": running.get("started_at"),
+                })
+        else:
+            execution_id = _start()
         logger.info(f"Workflow execution started with ID: {execution_id}")
 
         timer.stop()

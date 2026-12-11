@@ -192,7 +192,8 @@ def test_delete_removes_that_schedules_zone(monkeypatch):
     with _app.test_request_context("/x", method="DELETE"):
         sr.delete_job_schedule_by_type.__wrapped__(7, "workflow", 900)
     deletes = [p for sql, p in cur.executed if sql.startswith("DELETE FROM ScheduledJobParameters")]
-    assert deletes == [(41, "timezone@900")]
+    # its zone, and (since 2026-12-10) its overlap setting: nothing else
+    assert deletes == [(41, "timezone@900"), (41, "skip_if_running@900")]
 
 
 def test_list_reports_each_schedules_zone_and_code_flows(monkeypatch):

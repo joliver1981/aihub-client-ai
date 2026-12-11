@@ -70,12 +70,39 @@ def schedule_timezone(params, schedule_id) -> str:
     return str(own or params.get("timezone") or "").strip()
 
 
+# Scheduled workflow runs do not overlap (2026-12-10, see schedule_overlap.py).
+# The rule is a setting of each schedule, ON unless switched off, carried the
+# same way as the zone: job parameter "skip_if_running@<ScheduleId>" = "false".
+# No parameter = ON, so schedules made before the rule get it with no data
+# change. SCHEDULE_SKIP_IF_RUNNING=false turns the rule off for every schedule.
+SCHEDULE_SKIP_PREFIX = "skip_if_running@"
+_SKIP_OFF_VALUES = {"false", "0", "no", "off"}
+
+
+def schedule_skips_if_running(params, schedule_id) -> bool:
+    """Whether this schedule's run is skipped while a run of its workflow is
+    still in progress: yes, unless the install or the schedule switched it off."""
+    if str(os.getenv("SCHEDULE_SKIP_IF_RUNNING", "true")).strip().lower() in _SKIP_OFF_VALUES:
+        return False
+    if not isinstance(params, dict):
+        return True
+    own = params.get(f"{SCHEDULE_SKIP_PREFIX}{schedule_id}")
+    if isinstance(own, dict):
+        own = own.get("value")
+    if own is None:
+        return True
+    if isinstance(own, bool):
+        return own
+    return str(own).strip().lower() not in _SKIP_OFF_VALUES
+
+
 def workflow_run_variables(params):
     """Job parameters a scheduled WORKFLOW run receives as variables: all of
-    them except the scheduler's own per-schedule zone keys."""
+    them except the scheduler's own per-schedule keys (zone, overlap rule)."""
     if not isinstance(params, dict):
         return {}
-    return {k: v for k, v in params.items() if not str(k).startswith(SCHEDULE_TZ_PREFIX)}
+    return {k: v for k, v in params.items()
+            if not str(k).startswith((SCHEDULE_TZ_PREFIX, SCHEDULE_SKIP_PREFIX))}
 
 
 def _as_utc_aware(dt):
@@ -1786,16 +1813,32 @@ class JobSchedulerService:
                 'initiator': 'scheduler'
             }
             
-            # Add any additional parameters (never the scheduler's own zone keys)
+            # Add any additional parameters (never the scheduler's own per-schedule keys)
             run_variables = workflow_run_variables(parameters)
             if run_variables:
                 payload['variables'] = run_variables
+
+            # Not while the previous run of this workflow is still in progress
+            # (this schedule's setting, on unless switched off). The engine that
+            # runs workflows decides and answers status 'skipped'.
+            if schedule_skips_if_running(parameters, schedule_id):
+                payload['skip_if_running'] = True
 
             # Make API call to run the workflow
             headers = {'X-API-Key': os.getenv('API_KEY', '')}
             response = requests.post(api_url, json=payload, headers=headers)
             response.raise_for_status()
             response_data = response.json()
+
+            if isinstance(response_data, dict) and response_data.get('status') == 'skipped':
+                # Nothing was started: recorded as 'skipped' with the reason, and
+                # neither the run count nor the last run time moves.
+                message = str(response_data.get('message')
+                              or 'Skipped: the previous run of this workflow is still in progress.')
+                self._update_execution_record(execution_id, 'skipped', result_message=message[:1000])
+                logger.warning(f"Workflow job skipped: {job_name} (schedule {schedule_id}, "
+                               f"workflow {target_id}). {message}")
+                return
 
             # Update execution record
             self._update_execution_record(

@@ -83,12 +83,16 @@ class WorkflowAPIClient:
             return False
     
     def start_workflow(self, workflow_id: int, initiator: str = 'api', workflow_data: dict = None,
-                       variables: dict = None, requested_by: dict = None) -> dict:
+                       variables: dict = None, requested_by: dict = None,
+                       skip_if_running: bool = False) -> dict:
         """Start a workflow execution. `variables` are runtime values the
         executor service injects into workflow_data['variables'] before running
         (used by scheduled runs / Code Flow schedules to seed step inputs).
         `requested_by` ({user_id, name, via, notify}) names the person behind
-        the run, so workflow file drops can hand them its results."""
+        the run, so workflow file drops can hand them its results.
+        `skip_if_running` (scheduled runs): the run is not started while a run
+        of the same workflow is in progress; the answer then has
+        status 'skipped' and a message instead of an execution_id."""
         data = {'workflow_id': workflow_id, 'initiator': initiator}
         if workflow_data:
             data['workflow_data'] = workflow_data
@@ -96,6 +100,8 @@ class WorkflowAPIClient:
             data['variables'] = variables
         if requested_by:
             data['requested_by'] = requested_by
+        if skip_if_running:
+            data['skip_if_running'] = True
         return self._request('POST', '/api/workflow/run', data)
     
     def pause_workflow(self, execution_id: str) -> dict:
