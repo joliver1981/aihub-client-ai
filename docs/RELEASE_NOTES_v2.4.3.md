@@ -19,16 +19,6 @@ Includes everything released since v2.4.2.
   - **Shared computers:** a person who is still signed in to the identity provider in that browser is signed in to AI Hub without being asked. People who share a computer should log out of AI Hub and of the identity provider, or close the browser.
   - Active Directory (LDAP) sign-in uses the password form and is not affected.
 
-## Workflows
-
-- **Workflows built by The Agent or the AI Builder work on their first file more often.** Three faults in the workflow engine made a newly built workflow fail, or finish without part of its result, and the run did not say so:
-
-  - **Automation step: the list of produced files.** When an automation saved its files in a folder given to it as an input, the step's **Files Variable** was empty. It now lists those files. A step whose automation saves in its own run folder gives the same list as before.
-  - **Set Variable with "Evaluate as Expression": a variable inside quotes** (`'${name}.txt'`) gave the variable's name. It now gives its value.
-  - **An expression that cannot be calculated now fails the step.** Examples are the first item of an empty list, or a misspelled variable. The workflow follows the step's Fail connection, and the error names the values the expression had. Before, the text of the expression itself was used as the value and the run carried on, for example with a file named after the expression. Plain text in a field with the box ticked is still used as text.
-
-- **Dates in expressions.** `datetime` can be used in a Set Variable expression, for example `datetime.now().strftime('%Y%m%d')`. A date result is stored as text.
-
 ## Scheduled workflows
 
 - **A scheduled run is skipped while the previous run is still in progress.** A schedule used to start its workflow at every scheduled time, whether or not the earlier run had finished. A run that took longer than the interval was then joined by a second run working on the same files. Now, when a run of that workflow is still in progress at the scheduled time, the new run is skipped and the schedule carries on at its next time.
@@ -54,7 +44,6 @@ Run the v2.4.3 installer, restart the AI Hub services and hard-refresh your brow
 - **The site's address:** signed-out visitors now get the sign-in page instead of the landing page. `HOME_REDIRECT_TO_LOGIN=false` restores the landing page.
 - **Installs with single sign-on (SAML) switched on:** signed-out visitors are sent to the identity provider without seeing the sign-in page. Tell whoever uses a local account, the built-in `admin` included, to use `/login?local=1`. `SSO_AUTO_SIGN_IN=false` restores the sign-in page with its button.
 - **Scheduled workflows:** a scheduled run no longer starts while an earlier run of the same workflow is still in progress, and that includes a run waiting for an approval. Check any workflow that is scheduled more often than its runs take, or that waits for approvals: if its runs are meant to overlap, untick **Skip a run while the previous run is still in progress** on its schedule. `SCHEDULE_SKIP_IF_RUNNING=false` restores the old behaviour for every schedule.
-- **Workflow expressions:** a Set Variable step whose expression cannot be calculated now fails instead of passing the expression's text on. With no Fail connection the run stops there; inside a loop only that item ends and the loop goes on to the next. Runs that failed silently before will now show the failure. `WORKFLOW_STRICT_FORMULAS=false` restores the old behaviour.
 
 **New optional settings** (none has to be added; each is shown with its default)
 
@@ -66,7 +55,5 @@ Run the v2.4.3 installer, restart the AI Hub services and hard-refresh your brow
 | `DB_DRIVER_CHECK_TIMEOUT` | `10` | Seconds the driver test waits for a connection |
 | `SCHEDULE_SKIP_IF_RUNNING` | `true` | `false` = scheduled workflow runs always start, as before this release; the tick box on a schedule then has no effect |
 | `SCHEDULE_SKIP_IF_PAUSED` | `true` | `false` = a run that is paused or waiting for an approval does not hold back the next scheduled run |
-| `WORKFLOW_STRICT_FORMULAS` | `true` | `false` = a Set Variable expression that cannot be calculated passes its own text on, as before this release |
-| `WORKFLOW_FILES_FROM_INPUT_FOLDERS` | `true` | `false` = an Automation step lists only the files in its own run folder, as before this release |
 
 A change to `.env` takes effect when the AI Hub services are restarted.
