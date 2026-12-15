@@ -9735,10 +9735,11 @@ Guidelines:
             var_name = config.get('contentVariable', '')
             var_name = self._extract_variable_name(var_name)
             
-            if var_name not in variables:
-                raise ValueError(f"Variable '{var_name}' not found")
-            
-            content = variables[var_name]
+            if var_name in variables:
+                content = variables[var_name]
+            else:
+                # One field of a variable: ${invoice.Summary}, files[0]
+                content = self._get_field_of_variable(var_name, variables)
             
             # Convert objects/arrays to JSON strings
             if not isinstance(content, str):
@@ -9752,6 +9753,9 @@ Guidelines:
             if content_path:
                 # Navigate the path to get nested value
                 content = self._get_nested_value(prev_data, content_path)
+                if content is None and isinstance(prev_data, dict) and isinstance(prev_data.get('extraction'), dict):
+                    # AI Extract hands its fields on under 'extraction'; the field name alone means the field
+                    content = self._get_nested_value(prev_data['extraction'], content_path)
             else:
                 content = prev_data
             
@@ -9765,6 +9769,24 @@ Guidelines:
             raise ValueError(f"Unknown content source: {content_source}")
         
         return str(content)
+
+
+    def _get_field_of_variable(self, reference: str, variables: Dict) -> Any:
+        """The value behind a reference with a path (${invoice.Summary}, invoice.Lines[0].sku,
+        files[0]), read the way every ${...} text field reads it. Raises when the variable or
+        the field is not there, or the field is empty: the caller must never write the whole
+        object, or nothing, in place of the field that was asked for."""
+        match = re.fullmatch(r'\s*(?:\$\{([^{}]+)\}|([^${}]+))\s*', str(reference or ''))
+        path = (match.group(1) or match.group(2)).strip() if match else ''
+        parts = re.fullmatch(r'([^.\[]+)(?:\.|(?=\[))(.+)', path)
+        _, value = self.find_variable(parts.group(1), variables) if parts else (None, None)
+        if value is None:
+            raise ValueError(f"Variable '{reference}' not found")
+        field = self._get_nested_value_for_variables(value, parts.group(2))
+        if field is None:
+            has = f" (it has: {', '.join(map(str, value))})" if isinstance(value, dict) else ""
+            raise ValueError(f"'{parts.group(2)}' is empty or not found in variable '{parts.group(1)}'{has}")
+        return field
 
 
     def _get_nested_value(self, obj: any, path: str) -> any:
