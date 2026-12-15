@@ -1630,7 +1630,9 @@ Each field in the `fields` array contains:
 | Output Path (`outputPath`) | Path in previous output (when source is "output") | `data.results.length` |
 | Evaluate as Expression (`evaluateAsExpression`) | Evaluate using Python eval() | ✓ |
 
-**IMPORTANT**: Expression evaluation uses **Python eval()**, NOT JavaScript. All workflow variables are available in the eval context, along with the `math`, `json`, and `re` modules.
+**IMPORTANT**: Expression evaluation uses **Python eval()**, NOT JavaScript. All workflow variables are available in the eval context, along with the `math`, `json`, `re` and `datetime` modules. Outside quotes `${name}` is the variable itself; inside quotes it is the variable's value as text (`'${name}.txt'`). A date result is stored as text.
+
+**If an expression fails** (for example the first item of an empty list, or a misspelled variable), the step fails and the workflow follows its Fail connection. With no Fail connection the run stops there; inside a Loop only that item ends and the loop goes on to the next. The error names the values the expression had.
 
 **Expression Limitations**: eval() only supports expressions, NOT statements. You cannot use: `def`, `for`, `if/else` blocks, `import`, `class`, or assignments. For complex logic, use single-line expressions like dict/list comprehensions, ternary operators, or built-in functions like `next()`, `filter()`, `map()`.
 

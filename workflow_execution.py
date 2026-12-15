@@ -35,6 +35,7 @@ import ast
 import decimal
 import math
 from integration_workflow_node import execute_integration_node
+import workflow_formulas
 from config import MAX_LOG_CHARS
 try:  # workflow file drops (2026-10-10); never let it stop the engine
     import workflow_file_drops
@@ -4857,8 +4858,9 @@ Guidelines:
         string values support ${variable} substitution), outputVariable
         (object: status/run_id/exit_code/output_files/workdir/error),
         filesVariable (list of ABSOLUTE paths of files the run produced, for
-        downstream File/Document nodes), allowUnverified (default false),
-        continueOnError (default false).
+        downstream File/Document nodes: those in the run's own folder or, when
+        there are none, those it wrote to a folder or path passed as an input),
+        allowUnverified (default false), continueOnError (default false).
         """
         node_id = node.get('id')
         config = node.get('config', {}) or {}
@@ -4930,6 +4932,7 @@ Guidelines:
 
         self.log_execution(execution_id, node_id, 'info',
                            f"Automation node: running '{auto['name']}' (pinned v{auto['pinned_version']})")
+        before = self._files_at_input_paths(run_inputs)
         try:
             runner = AutomationRunner(manager=manager)
             result = runner.run(automation_id, inputs=run_inputs, trigger='workflow')
@@ -4940,6 +4943,13 @@ Guidelines:
         workdir = result.get('workdir') or ''
         rel_files = result.get('output_files') or []
         abs_files = [os.path.join(workdir, f) for f in rel_files] if workdir else []
+        from_inputs = False
+        if not abs_files and before:
+            # The runner lists the files in the run's own folder. An automation told
+            # where to write (an output folder or path passed as an input) leaves
+            # none there, and this list came back empty although files were produced.
+            abs_files = self._files_written_at_input_paths(before, self._files_at_input_paths(run_inputs))
+            from_inputs = bool(abs_files)
         output_obj = {
             'status': status,
             'run_id': result.get('run_id'),
@@ -4970,6 +4980,7 @@ Guidelines:
         self.log_execution(
             execution_id, node_id, ('info' if ok else 'warning'),
             f"Automation '{auto['name']}': outcome={status}, files={len(abs_files)}"
+            + (" (written to a folder or path passed as an input)" if from_inputs else '')
             + (f", error={result.get('error')}" if result.get('error') else '')
             + (f" — stderr: {stderr_tail}" if stderr_tail else ''))
 
@@ -4979,6 +4990,47 @@ Guidelines:
                 err = f"{err} — stderr: {stderr_tail}"
             return {'success': False, 'error': err, 'data': output_obj}
         return {'success': True, 'data': output_obj}
+
+    @staticmethod
+    def _files_at_input_paths(run_inputs) -> Dict[str, tuple]:
+        """{path: (modified, size)} for every file an automation's inputs point at:
+        the files directly in a folder given as an input, and a path given as an
+        input itself ((None, None) while it does not exist yet). Never raises:
+        an input that is not a reachable path is simply not one.
+        WORKFLOW_FILES_FROM_INPUT_FOLDERS=false turns the whole rule off."""
+        found: Dict[str, tuple] = {}
+        if str(os.getenv('WORKFLOW_FILES_FROM_INPUT_FOLDERS', 'true')).strip().lower() in ('false', '0', 'no', 'off'):
+            return found
+        for value in (run_inputs or {}).values():
+            if not isinstance(value, str) or not value.strip() or '\n' in value or not os.path.isabs(value.strip()):
+                continue
+            path = os.path.normpath(value.strip())
+            try:
+                if os.path.isdir(path):
+                    found.setdefault(path, (None, None))
+                    with os.scandir(path) as entries:
+                        for entry in entries:
+                            if entry.is_file() and not entry.name.startswith('~$'):
+                                st = entry.stat()
+                                found[entry.path] = (st.st_mtime_ns, st.st_size)
+                elif os.path.isfile(path):
+                    st = os.stat(path)
+                    found[path] = (st.st_mtime_ns, st.st_size)
+                elif os.path.isdir(os.path.dirname(path)):
+                    found[path] = (None, None)
+            except (OSError, ValueError):
+                continue
+        return found
+
+    @staticmethod
+    def _files_written_at_input_paths(before: Dict[str, tuple], after: Dict[str, tuple]) -> List[str]:
+        """Files that are new or changed since `before`. A file that only moved
+        from one input folder to another (an archived input) was not produced."""
+        gone = {(os.path.basename(p).lower(), v[1]) for p, v in before.items()
+                if v[0] is not None and (p not in after or after[p][0] is None)}
+        return sorted(p for p, v in after.items()
+                      if v[0] is not None and before.get(p) != v
+                      and (os.path.basename(p).lower(), v[1]) not in gone)
 
     def _execute_code_step_node(self, execution_id, node, variables):
         """Run an INLINE Code Step — the atom of a CODE FLOW (see
@@ -6657,6 +6709,7 @@ Guidelines:
 
                 # Evaluate as expression if configured (or auto-detected)
                 if evaluate_as_expression:
+                    eval_locals, formula_builtins = {}, set()
                     try:
                         self.log_execution(
                             execution_id, node_id, "debug",
@@ -6674,6 +6727,7 @@ Guidelines:
                             'math': math,
                             'json': json,
                             're': re,
+                            'datetime': workflow_formulas.FORMULA_DATETIME,
                             
                             # Type constructors
                             'str': str,
@@ -6734,6 +6788,7 @@ Guidelines:
                             '_previousStepOutput': variables.get('_previousStepOutput', {})
                         }
                         
+                        formula_builtins = set(eval_locals)
                         # Add all workflow variables directly to eval context
                         for var_name, var_value in variables.items():
                             # Clean variable name (remove ${} wrapper if present)
@@ -6795,10 +6850,16 @@ Guidelines:
                                         execution_id, node_id, "debug",
                                         f"Auto-parsed JSON strings in list variable '{var_name}'")
                         
-                        # Convert ${varName} syntax to bare varName in the expression
-                        # This allows users to write ${firstName} + " " + ${lastName}
-                        # which becomes: firstName + " " + lastName
-                        processed_expr = re.sub(r'\$\{([^}]+)\}', r'\1', value_expression)
+                        # ${varName} outside quotes is the variable: ${firstName} + " " + ${lastName}
+                        # becomes firstName + " " + lastName. Inside quotes it is the variable's
+                        # value as text: '${firstName}.txt' (see workflow_formulas).
+                        expr_compiled, processed_expr, not_found = workflow_formulas.compile_formula(
+                            value_expression,
+                            lambda ref: self._replace_variable_references(ref, variables))
+                        for ref in not_found:
+                            self.log_execution(
+                                execution_id, node_id, "warning",
+                                f"'{ref}' in this formula could not be resolved: there is no such variable at this point")
 
                         # DEBUG: Log what's in eval_locals
                         self.log_execution(
@@ -6824,15 +6885,22 @@ Guidelines:
                             'range': range, 'zip': zip, 'map': map, 'filter': filter,
                             'isinstance': isinstance, 'type': type,
                             'True': True, 'False': False, 'None': None,
+                            '__import__': workflow_formulas.formula_import,
                         }
                         eval_locals["__builtins__"] = safe_builtins
-                        expr_compiled = compile(processed_expr, '<string>', 'eval')
-                        value = eval(expr_compiled, eval_locals)
+                        value = workflow_formulas.storable(eval(expr_compiled, eval_locals))
 
                         self.log_execution(
                             execution_id, node_id, "info",
                             f"Evaluated expression: {value_expression} -> {value}")
                     except Exception as e:
+                        problem = workflow_formulas.failure_message(
+                            value_expression, e,
+                            marked=bool(node_config.get('evaluateAsExpression', False)),
+                            looks_like_python=self._looks_like_python_expression(value_expression),
+                            names=eval_locals, builtin_names=formula_builtins)
+                        if problem:
+                            raise ValueError(problem) from e
                         self.log_execution(
                             execution_id, node_id, "warning",
                             f"Expression evaluation error: {str(e)}, using raw string")
@@ -6889,6 +6957,7 @@ Guidelines:
 
                 # Evaluate as expression if configured (or auto-detected)
                 if evaluate_as_expression:
+                    eval_locals, formula_builtins = {}, set()
                     try:
                         self.log_execution(
                             execution_id, node_id, "debug",
@@ -6906,6 +6975,7 @@ Guidelines:
                             'math': math,
                             'json': json,
                             're': re,
+                            'datetime': workflow_formulas.FORMULA_DATETIME,
                             
                             # Type constructors
                             'str': str,
@@ -6966,6 +7036,7 @@ Guidelines:
                             '_previousStepOutput': variables.get('_previousStepOutput', {})
                         }
                         
+                        formula_builtins = set(eval_locals)
                         # Add all workflow variables directly to eval context
                         for var_name, var_value in variables.items():
                             # Clean variable name (remove ${} wrapper if present)
@@ -7027,10 +7098,16 @@ Guidelines:
                                         execution_id, node_id, "debug",
                                         f"Auto-parsed JSON strings in list variable '{var_name}'")
                         
-                        # Convert ${varName} syntax to bare varName in the expression
-                        # This allows users to write ${firstName} + " " + ${lastName}
-                        # which becomes: firstName + " " + lastName
-                        processed_expr = re.sub(r'\$\{([^}]+)\}', r'\1', value_expression)
+                        # ${varName} outside quotes is the variable: ${firstName} + " " + ${lastName}
+                        # becomes firstName + " " + lastName. Inside quotes it is the variable's
+                        # value as text: '${firstName}.txt' (see workflow_formulas).
+                        expr_compiled, processed_expr, not_found = workflow_formulas.compile_formula(
+                            value_expression,
+                            lambda ref: self._replace_variable_references(ref, variables))
+                        for ref in not_found:
+                            self.log_execution(
+                                execution_id, node_id, "warning",
+                                f"'{ref}' in this formula could not be resolved: there is no such variable at this point")
 
                         # DEBUG: Log what's in eval_locals
                         self.log_execution(
@@ -7056,15 +7133,22 @@ Guidelines:
                             'range': range, 'zip': zip, 'map': map, 'filter': filter,
                             'isinstance': isinstance, 'type': type,
                             'True': True, 'False': False, 'None': None,
+                            '__import__': workflow_formulas.formula_import,
                         }
                         eval_locals["__builtins__"] = safe_builtins
-                        expr_compiled = compile(processed_expr, '<string>', 'eval')
-                        value = eval(expr_compiled, eval_locals)
+                        value = workflow_formulas.storable(eval(expr_compiled, eval_locals))
 
                         self.log_execution(
                             execution_id, node_id, "info",
                             f"Evaluated expression: {value_expression} -> {value}")
                     except Exception as e:
+                        problem = workflow_formulas.failure_message(
+                            value_expression, e,
+                            marked=bool(node_config.get('evaluateAsExpression', False)),
+                            looks_like_python=self._looks_like_python_expression(value_expression),
+                            names=eval_locals, builtin_names=formula_builtins)
+                        if problem:
+                            raise ValueError(problem) from e
                         self.log_execution(
                             execution_id, node_id, "warning",
                             f"Expression evaluation error: {str(e)}, using raw string")

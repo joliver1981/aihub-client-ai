@@ -2512,10 +2512,12 @@ A repeated_group named Lines is an array at ${extractedData.Lines} — feed it t
      * List or dict comprehensions: [x for x in items], {k: v for k, v in items}
      * Arithmetic operations on variables: dollar-brace-count * 10
      * String concatenation with +: dollar-brace-first + " " + dollar-brace-last
-     * Array indexing: dollar-brace-items[0]
+     * Array indexing: dollar-brace-items[0] (the index goes INSIDE the braces, before the closing brace)
      * Ternary expressions: "yes" if dollar-brace-val > 0 else "no"
    - When evaluateAsExpression is TRUE: Expression is evaluated using PYTHON eval() with all workflow variables available in context
-   - Also available in eval context: math, json, re modules
+   - Also available in eval context: math, json, re and datetime (datetime.now() works; a date result is stored as ISO text)
+   - References: outside quotes dollar-brace-name is the variable itself (number, list, object); inside quotes it is the variable's value as text, e.g. 'dollar-brace-name.txt'
+   - If the expression cannot be calculated (an empty list indexed with [0], a missing key, a misspelled variable) the step fails and follows its FAIL connection. With none, the run stops there; inside a Loop only that item ends and the loop goes on to the next. Give the node a FAIL connection when that can happen.
    - IMPORTANT: eval() only supports expressions, NOT statements. Cannot use: def, for, if/else blocks, import, class, assignments
    - For complex logic, use single-line expressions like dict/list comprehensions, ternary operators, or built-in functions like next(), filter(), map()
    - When evaluateAsExpression is FALSE (default): Value is stored as a literal string. No computation occurs.
@@ -2693,7 +2695,7 @@ Common patterns:
 - Optional config fields:
   * inputs: object of input values for the run; string values support dollar-brace variable substitution.
   * outputVariable: variable that receives the full result object (status, run_id, exit_code, output_files, workdir, error).
-  * filesVariable: variable that receives the LIST of ABSOLUTE paths of files the run produced — feed downstream File/Document nodes.
+  * filesVariable: variable that receives the LIST of ABSOLUTE paths of files the run produced — feed downstream File/Document nodes. These are the files in the run's own folder or, when there are none, the new or changed files in a folder passed as an input (e.g. output_dir) or at a path passed as an input. The list is EMPTY when the run wrote no file, so route the next node's FAIL connection.
   * allowUnverified: boolean (default false). The run outcome is honest tri-state: success / failed / unverified. By default only success follows the pass connection; set true to also pass on unverified (e.g. remote upload that could not be independently checked).
   * continueOnError: boolean (default false).
 - Outputs:
@@ -2874,7 +2876,7 @@ Portal
 Automation
 - Run a persisted Automation (an AI-generated, versioned Python solution built in Command Center) as a workflow step — for custom logic the other node types cannot express (PDF parsing, complex transforms, verified API/SFTP pushes).
 - The node does NOT contain code — it runs the automation's PROMOTED (pinned) version; the automation must already exist with a promoted version. Reference by automationId (GUID) or automationName.
-- Optional config: inputs (object of run inputs; string values support dollar-brace substitution), outputVariable (full result object: status, run_id, exit_code, output_files, workdir, error), filesVariable (list of ABSOLUTE paths of files the run produced — feed downstream File/Document nodes), allowUnverified (default false — outcomes are honest tri-state success/failed/unverified and only success passes unless this is set), continueOnError (default false)
+- Optional config: inputs (object of run inputs; string values support dollar-brace substitution), outputVariable (full result object: status, run_id, exit_code, output_files, workdir, error), filesVariable (list of ABSOLUTE paths of files the run produced — feed downstream File/Document nodes; includes files written to a folder passed as an input, such as output_dir, when the run left none in its own folder; empty when nothing was written), allowUnverified (default false — outcomes are honest tri-state success/failed/unverified and only success passes unless this is set), continueOnError (default false)
 - Outputs: produced file paths in filesVariable; full run result in outputVariable
 
 File Transfer
@@ -2896,6 +2898,9 @@ GENERAL AUTHORING RULES (apply to every node)
   addresses) are WORKFLOW VARIABLES: create them with add_variable (they appear in the
   designer's Variables window) and reference them with dollar-brace. Do not use Set Variable
   nodes for fixed settings.
+- One item of a list: put the index INSIDE the braces (name, then [0], then the closing brace).
+  That works in every field. An index written after the closing brace is only understood in an
+  evaluated expression; in any other field it gives the whole list as text.
 - Use only the config keys documented for a node type. A key the engine does not read is
   ignored silently and is reported back to you as a validation warning to fix.
 """

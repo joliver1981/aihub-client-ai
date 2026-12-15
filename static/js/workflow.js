@@ -2357,7 +2357,8 @@ const nodeConfigTemplates = {
                 <div class="col-md-6 mb-2">
                     <label class="form-label small">Files Variable</label>
                     <input type="text" class="form-control form-control-sm" name="filesVariable"
-                        placeholder="list of produced file paths">
+                        placeholder="list of produced file paths"
+                        title="The files the run produced, including files it wrote to a folder you passed as an input. Empty when it wrote none.">
                 </div>
             </div>
             <div class="form-check form-check-inline">
@@ -7655,7 +7656,8 @@ nodeConfigTemplates['Set Variable'] = {
             </div>
             <small class="form-text text-muted">
                 You can access existing variables using $\{varName\} syntax. If "Evaluate as Expression" is checked,
-                you can use Python expressions like $\{varA\} + $\{varB\} or Math functions.
+                you can use Python expressions like $\{varA\} + $\{varB\} or Math functions. Inside quotes,
+                $\{varName\} is the variable's value as text. If an expression cannot be calculated, the step fails.
             </small>
         </div>
         <div id="output-path-group" class="mb-3" style="display: none;">

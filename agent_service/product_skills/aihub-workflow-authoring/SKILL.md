@@ -108,6 +108,17 @@ attach them in chat.
   (build, dry-run, promote; then call it from an Automation node by
   `automationName` with an `inputs` map). Automations are also the place for
   any logic no node does.
+- Automation node: `filesVariable` lists the files the run produced, including
+  files it wrote to a folder you passed as an input (`output_dir`). It is
+  empty when the run wrote nothing, so give the next node a `fail` path.
+  `list_playbooks` lists the automations; `get_automation` shows one's inputs.
+- One item of a list: the index goes INSIDE the braces, `${files[0]}`. That
+  works in every field; `${files}[0]` in a plain field is the whole list as
+  text followed by "[0]".
+- Set Variable with `evaluateAsExpression`: outside quotes `${name}` is the
+  variable itself; inside quotes it is its value as text. To name a file next
+  to another: `${files[0]}.rsplit('.', 1)[0] + '_Summary.txt'`. An expression
+  that cannot be calculated fails the step, so route its `fail` connection.
 - `${var.field}` reads into objects. Expression Conditionals understand JSON
   `null`, `true` and `false` in substituted values.
 - Excel Export reopens the workbook for every row: fine for hundreds of rows
