@@ -111,7 +111,7 @@ attach them in chat.
 - Automation node: `filesVariable` lists the files the run produced, including
   files it wrote to a folder you passed as an input (`output_dir`). It is
   empty when the run wrote nothing, so give the next node a `fail` path.
-  `list_playbooks` lists the automations; `get_automation` shows one's inputs.
+  `list_automations` lists them; `get_automation` shows one's inputs.
 - One item of a list: the index goes INSIDE the braces, `${files[0]}`. That
   works in every field; `${files}[0]` in a plain field is the whole list as
   text followed by "[0]".

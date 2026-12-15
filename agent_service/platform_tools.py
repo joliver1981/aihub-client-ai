@@ -964,6 +964,39 @@ async def list_playbooks(args: dict[str, Any]) -> dict[str, Any]:
 
 
 @tool(
+    "list_automations",
+    "List the automations (single Python scripts) that exist in AI Hub: id, name, current and pinned "
+    "version. Optional search filters by a case-insensitive part of the name. Read-only.",
+    {"type": "object", "properties": {"search": {"type": "string"}}, "additionalProperties": False},
+)
+async def list_automations(args: dict[str, Any]) -> dict[str, Any]:
+    user = CURRENT_USER.get()
+    body = {"action": "list",
+            "user_context": {"user_id": int(user.get("user_id") or 0),
+                             "role": int(user.get("role") or 2),
+                             "username": str(user.get("username") or "agent")},
+            "payload": {}}
+    try:
+        data, status = await _post("/automations/api/internal/manage", body)
+    except Exception as e:
+        return _text(f"Could not list automations: {e}", is_error=True)
+    if status == 403:        # a refusal is an answer, not a failed call (list_playbooks says it as text too)
+        return _text(f"This user cannot see the automations: {data.get('error', 'access denied')}.")
+    if status >= 400:
+        return _text(f"Could not list automations (HTTP {status}): {data.get('error', data)}", is_error=True)
+    rows = data.get("automations") or []
+    if not rows:
+        return _text("No automations exist yet.")
+    q = str(args.get("search") or "").strip()
+    hits = [a for a in rows if q.lower() in str(a.get("name") or "").lower()]
+    if not hits:
+        return _text(f"No automation's name contains '{q}' ({len(rows)} exist; call without search to see them all).")
+    return _text(f"Automations ({len(hits)}" + (f" of {len(rows)} match '{q}'" if q else "") + "):\n"
+                 + "\n".join(f"- {a.get('automation_id')} — {a.get('name')} (v{a.get('current_version')}, "
+                             f"pinned v{a.get('pinned_version')})" for a in hits))
+
+
+@tool(
     "list_recent_runs",
     "Show recent execution history. Without arguments: the latest workflow "
     "executions with their honest statuses. With automation_id: that "
@@ -1129,6 +1162,7 @@ AIHUB_TOOLS = [
     get_my_contact_info,
     find_user_contact,
     list_playbooks,
+    list_automations,
     list_recent_runs,
     list_secret_names,
     store_platform_secret,

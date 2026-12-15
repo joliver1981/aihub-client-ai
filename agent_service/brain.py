@@ -266,7 +266,7 @@ _READ_TOOL_NAMES = [
     "list_data_connections", "get_connection_schema", "probe_connection_query",
     "search_tables",
     "ask_agent", "get_my_contact_info", "find_user_contact", "list_playbooks",
-    "list_recent_runs", "search_web", "list_mcp_servers", "render_map",
+    "list_automations", "list_recent_runs", "search_web", "list_mcp_servers", "render_map",
     "geocode_places",
     "check_automation_run", "get_automation", "list_code_flows",
     "get_code_flow", "list_my_work", "list_skills",

@@ -64,6 +64,7 @@ def probes(ctx):
          ("get_connection_schema", {"connection": "AIRDB2"}, "read", True),
          ("probe_connection_query", {"connection": "AIRDB2", "sql": "SELECT 1 AS one"}, "read", True),
          ("list_playbooks", {}, "read", True),
+         ("list_automations", {}, "read", True),
          ("list_recent_runs", {}, "read", True),
          ("list_secret_names", {}, "read", True),
          ("get_my_contact_info", {}, "read", True),
